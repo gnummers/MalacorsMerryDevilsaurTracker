@@ -20,6 +20,7 @@ local SHOW_SECONDS = 4
 local FADE_SECONDS = 0.8
 local AUDITION_GAP_SECONDS = 3.5
 local TAB_YIELD_SECONDS = 2 -- after a TAB press, TAB is normal for this long
+local SIGHTING_SECONDS = 15 -- TAB stays ready this long after a sighting without a nameplate
 local STAR = 1
 
 -- Goblin greeting files (FileDataIDs), in /merry sounds order.
@@ -42,6 +43,7 @@ end
 local db
 local active = false
 local lastAlert = {} -- [guid] = time of last alert
+local lastSeenName, lastSeenAt -- latest living Devilsaur, however it was noticed
 local lastSoundAt
 local soundHandle
 local auditionRun = 0
@@ -248,6 +250,7 @@ local function CheckUnit(unit)
 		return
 	end
 	local now = GetTime()
+	lastSeenName, lastSeenAt = name, now
 	if lastAlert[guid] and now - lastAlert[guid] < REALERT_SECONDS then
 		return
 	end
@@ -258,21 +261,32 @@ end
 ---------------------------------------------------------------------------
 -- TAB: target the closest Devilsaur and star it
 --
--- TAB is borrowed with a temporary override, never rebound: only out of
--- combat, with a living Devilsaur in view that hasn't just been tabbed to.
--- The rest of the time TAB does whatever the player has it bound to.
+-- TAB is borrowed with a temporary override, never rebound: only while a
+-- living Devilsaur is around that hasn't just been tabbed to, and for one
+-- press. The rest of the time TAB does whatever the player has it bound to.
 ---------------------------------------------------------------------------
 
 -- Targeting and marking are protected, so they must run from a secure button.
 local tabButton = CreateFrame("Button", "MalacorsMerryTabButton", UIParent, "SecureActionButtonTemplate")
-tabButton:RegisterForClicks("AnyDown")
-tabButton:SetAttribute("useOnKeyDown", true)
-tabButton:SetAttribute("type", "macro")
+tabButton:SetSize(1, 1)
+tabButton:SetPoint("CENTER")
+tabButton:SetAlpha(0)
+tabButton:EnableMouse(false)
+tabButton:RegisterForClicks("AnyUp")
+tabButton:SetAttribute("useOnKeyDown", false)
+tabButton:SetAttribute("type1", "macro")
+
+-- Bindings are locked in combat, except from a secure snippet like this one,
+-- which hands TAB back right after the press.
+SecureHandlerWrapScript(tabButton, "OnClick",
+	CreateFrame("Frame", nil, UIParent, "SecureHandlerBaseTemplate"),
+	[[return nil, "release"]], [[self:ClearBindings()]])
 
 local tabHeld = false
 local tabYieldUntil = 0
 local tabbedGUID
 local refreshQueued = false
+local lastPress = "none yet"
 
 -- Estimated distance in yards; a large number when unknown.
 local function GetDistance(unit)
@@ -308,16 +322,24 @@ local function ClosestDevilsaurName()
 	return bestName
 end
 
+-- What TAB should look for: the closest with a nameplate, else a recent sighting.
+local function WantedName()
+	local name = ClosestDevilsaurName()
+	if not name and lastSeenAt and GetTime() - lastSeenAt < SIGHTING_SECONDS then
+		name = lastSeenName
+	end
+	return name
+end
+
+-- Only our own TAB press counts: this client hides raid marks from addons, so
+-- there is no telling whether a target already has its star.
 local function TargetIsDone()
 	local guid = GetDevilsaur("target")
-	if not guid then
-		return false
-	end
-	if guid == tabbedGUID then
-		return true
-	end
-	local mark = GetRaidTargetIndex("target")
-	return issecretvalue and issecretvalue(mark) or mark == STAR
+	return guid ~= nil and guid == tabbedGUID
+end
+
+local function TabIsNormal()
+	return GetBindingAction("TAB") == "TARGETNEARESTENEMY"
 end
 
 local function ReleaseTab()
@@ -327,17 +349,51 @@ local function ReleaseTab()
 	end
 end
 
+-- This client won't target one particular nameplate, so target by name: the
+-- game picks the nearest.
+local function BuildTabMacro()
+	local lines = {}
+	local name = WantedName()
+	if name then
+		lines[1] = "/cleartarget"
+		lines[2] = "/targetexact " .. name
+		lines[3] = "/cleartarget [dead]"
+		-- "!" sets the star without toggling off one that is already there.
+		lines[4] = "/targetmarker [exists,harm,nodead] !" .. STAR
+	end
+	-- Nothing found (or only a corpse): do what an ordinary TAB would.
+	if TabIsNormal() then
+		lines[#lines + 1] = name and "/targetenemy [noexists]" or "/targetenemy"
+	end
+	return table.concat(lines, "\n"), name
+end
+
 local function RefreshTab()
 	if InCombatLockdown() then
 		return
 	end
 	local wanted = active and not db.tabOff and GetTime() >= tabYieldUntil
-		and not TargetIsDone() and ClosestDevilsaurName() ~= nil
+		and not TargetIsDone() and WantedName() ~= nil
 	if not wanted then
 		ReleaseTab()
 	elseif not tabHeld then
 		SetOverrideBindingClick(tabButton, true, "TAB", "MalacorsMerryTabButton", "LeftButton")
 		tabHeld = true
+	end
+end
+
+-- Runs just before combat locks bindings. If a Devilsaur is around, keep TAB
+-- for one press, using a macro prepared now. A custom TAB binding is given
+-- back instead, since the macro could not stand in for it.
+local function PrepareTabForCombat()
+	RefreshTab()
+	if not tabHeld or InCombatLockdown() then
+		return
+	end
+	if TabIsNormal() then
+		tabButton:SetAttribute("macrotext1", (BuildTabMacro()))
+	else
+		ReleaseTab()
 	end
 end
 
@@ -350,40 +406,34 @@ local function QueueRefreshTab()
 	C_Timer.After(0, function()
 		refreshQueued = false
 		RefreshTab()
+		if tabHeld and not ClosestDevilsaurName() then
+			C_Timer.After(SIGHTING_SECONDS, RefreshTab) -- let go when the sighting expires
+		end
 	end)
 end
 
--- Built on each press so it uses current distances. This client won't target
--- one particular nameplate, so target by name: the game picks the nearest.
-local function BuildTabMacro()
-	local lines = {}
-	local name = ClosestDevilsaurName()
-	if name then
-		lines[1] = "/cleartarget"
-		lines[2] = "/targetexact " .. name
-		lines[3] = "/cleartarget [dead]"
-		-- "!" sets the star without toggling off one that is already there.
-		lines[4] = "/targetmarker [exists,harm,nodead] !" .. STAR
-	end
-	-- Nothing found (or only a corpse): do what an ordinary TAB would.
-	if GetBindingAction("TAB") == "TARGETNEARESTENEMY" then
-		lines[#lines + 1] = name and "/targetenemy [noexists]" or "/targetenemy"
-	end
-	return table.concat(lines, "\n")
-end
-
+local pressedName
 tabButton:SetScript("PreClick", function(self)
 	if not InCombatLockdown() then
-		self:SetAttribute("macrotext", BuildTabMacro())
+		local macro
+		macro, pressedName = BuildTabMacro() -- current distances
+		self:SetAttribute("macrotext1", macro)
+	else
+		pressedName = "prepared before combat"
 	end
 end)
 
 tabButton:SetScript("PostClick", function()
-	tabbedGUID = GetDevilsaur("target")
-	-- Hand TAB straight back, even if nothing was found, so it never sticks.
-	tabYieldUntil = GetTime() + TAB_YIELD_SECONDS
-	RefreshTab()
-	C_Timer.After(TAB_YIELD_SECONDS + 0.1, RefreshTab)
+	local guid, _, name = GetDevilsaur("target")
+	lastPress = "looked for " .. tostring(pressedName) .. ", got " .. (name or "no Devilsaur")
+		.. (InCombatLockdown() and " (in combat)" or "")
+	tabbedGUID = guid
+	tabHeld = false -- the secure snippet has already released the binding
+	if not guid then
+		-- Leave TAB normal for a moment, so a miss can never trap it.
+		tabYieldUntil = GetTime() + TAB_YIELD_SECONDS
+		C_Timer.After(TAB_YIELD_SECONDS + 0.1, RefreshTab)
+	end
 end)
 
 local function InUngoro()
@@ -418,9 +468,8 @@ local function UpdateZone()
 		events:UnregisterEvent("PLAYER_TARGET_CHANGED")
 		events:UnregisterEvent("UPDATE_MOUSEOVER_UNIT")
 		events:UnregisterEvent("NAME_PLATE_UNIT_REMOVED")
-		events:UnregisterEvent("RAID_TARGET_UPDATE")
 		wipe(lastAlert)
-		tabbedGUID = nil
+		tabbedGUID, lastSeenName, lastSeenAt = nil, nil, nil
 		RefreshTab()
 		return
 	end
@@ -428,10 +477,9 @@ local function UpdateZone()
 	events:RegisterEvent("PLAYER_TARGET_CHANGED")
 	events:RegisterEvent("UPDATE_MOUSEOVER_UNIT")
 	events:RegisterEvent("NAME_PLATE_UNIT_REMOVED")
-	events:RegisterEvent("RAID_TARGET_UPDATE")
 	if not warnedNameplates and not NameplatesOn() then
 		warnedNameplates = true
-		Print("Enemy nameplates are off, so I can only spot Devilsaurs you target or mouse over, and TAB won't pick them.")
+		Print("Enemy nameplates are off, so I can only spot Devilsaurs you target or mouse over.")
 	end
 	-- Anything already in view when we start listening.
 	for i = 1, 40 do
@@ -460,10 +508,10 @@ events:SetScript("OnEvent", function(self, event, unit)
 	elseif event == "NAME_PLATE_UNIT_ADDED" then
 		CheckUnit(unit)
 		QueueRefreshTab()
-	elseif event == "NAME_PLATE_UNIT_REMOVED" or event == "RAID_TARGET_UPDATE" then
+	elseif event == "NAME_PLATE_UNIT_REMOVED" then
 		QueueRefreshTab()
 	elseif event == "PLAYER_REGEN_DISABLED" then
-		ReleaseTab() -- fires just before bindings lock, so TAB is normal in combat
+		PrepareTabForCombat()
 	elseif event == "PLAYER_REGEN_ENABLED" then
 		RefreshTab()
 	elseif event == "PLAYER_TARGET_CHANGED" then
@@ -471,6 +519,7 @@ events:SetScript("OnEvent", function(self, event, unit)
 		QueueRefreshTab()
 	elseif event == "UPDATE_MOUSEOVER_UNIT" then
 		CheckUnit("mouseover")
+		QueueRefreshTab()
 	else
 		UpdateZone()
 		-- The map can lag behind the zone event, notably after loading screens.
@@ -526,6 +575,25 @@ local function ShowHelp()
 	print("  |cffffd100/merry move|r - move the orc, and again to lock it")
 	print("  |cffffd100/merry mute|r - turn the sound on or off")
 	print("  |cffffd100/merry tab|r - TAB targets and stars the closest Devilsaur (now " .. (db.tabOff and "off" or "on") .. ")")
+	print("  |cffffd100/merry debug|r - details for a bug report")
+end
+
+-- Facts for a bug report.
+local function ShowDebug()
+	local plates, saurs = 0, 0
+	for i = 1, 40 do
+		if UnitExists("nameplate" .. i) then
+			plates = plates + 1
+			if GetDevilsaur("nameplate" .. i) then
+				saurs = saurs + 1
+			end
+		end
+	end
+	Print("debug, version " .. tostring(C_AddOns.GetAddOnMetadata("MalacorsMerryDevilsaurTracker", "Version")))
+	print("  Map " .. tostring(C_Map.GetBestMapForUnit("player")) .. ", tracking " .. tostring(active) .. ", in combat " .. tostring(InCombatLockdown()))
+	print("  Enemy nameplates on: " .. tostring(NameplatesOn()) .. ", in view: " .. plates .. ", Devilsaurs: " .. saurs .. ", TAB would look for: " .. tostring(WantedName()))
+	print("  TAB feature on: " .. tostring(not db.tabOff) .. ", ready: " .. tostring(tabHeld) .. ", TAB does: " .. tostring(GetBindingAction("TAB", true)) .. ", normally: " .. tostring(GetBindingAction("TAB")))
+	print("  Last TAB press: " .. lastPress)
 end
 
 SLASH_MALACORSMERRY1 = "/merry"
@@ -550,8 +618,10 @@ SlashCmdList["MALACORSMERRY"] = function(message)
 		Print(db.muted and "Sound muted." or "Sound on.")
 	elseif command == "tab" then
 		db.tabOff = not db.tabOff
-		RefreshTab() -- in combat TAB is already normal; this applies afterwards
+		RefreshTab() -- in combat this waits until the fight is over
 		Print(db.tabOff and "TAB is left alone." or "TAB targets and stars the closest Devilsaur when one is near.")
+	elseif command == "debug" then
+		ShowDebug()
 	else
 		ShowHelp()
 	end
