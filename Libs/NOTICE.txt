@@ -1,0 +1,10 @@
+Bundled libraries, unmodified. Each keeps its own terms.
+
+LibStub, CallbackHandler-1.0: Ace3 Development Team. BSD-style license,
+included in each folder.
+
+LibDBIcon-1.0: LibDBIcon authors. BSD-style license, included in its folder.
+https://www.wowace.com/projects/libdbicon-1-0
+
+LibDataBroker-1.1: tekkub and contributors.
+https://github.com/tekkub/libdatabroker-1-1

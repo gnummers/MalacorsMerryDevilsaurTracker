@@ -1,12 +1,16 @@
 -- Malacor's Merry Devilsaur Tracker
 -- Shows a happy orc and plays a goblin voice line when a living Devilsaur
--- comes into range in Un'Goro Crater. TAB targets the closest one and stars it.
+-- comes into range in Un'Goro Crater. A key of your choice, or TAB if you turn
+-- that on, targets the closest one and stars it. The Options window is in Options.lua.
+
+local _, ns = ...
 
 local MEDIA = "Interface\\AddOns\\MalacorsMerryDevilsaurTracker\\Media\\"
 local UNGORO_MAP_ID = 1449
 local KING_MOSH_ID = 6584
 
--- NPC IDs from Wowhead's WoW Forever database.
+-- NPC IDs from Wowhead's WoW Forever database. Names are replaced by the
+-- client's own as they are seen, for clients in other languages.
 local DEVILSAURS = {
 	[6498] = "Devilsaur",
 	[6499] = "Ironhide Devilsaur",
@@ -24,6 +28,8 @@ local TAB_REPEAT_SECONDS = 60 -- after a TAB press, the Devilsaurs in view don't
 local KEY_HOLD_LIMIT = 2 -- a key that reads as held for longer is taken as stuck (Alt-Tab can do that)
 local SIGHTING_SECONDS = 15 -- TAB stays ready this long after a sighting without a nameplate
 local STAR = 1
+local MACRO_LIMIT = 255 -- longest macro text the client runs
+local KEY_COMMAND = "CLICK MalacorsMerryTargetButton:LeftButton" -- as in Bindings.xml
 
 -- Goblin greeting files (FileDataIDs), in /merry sounds order.
 local DEFAULT_SOUND = 550805
@@ -118,7 +124,19 @@ orc.glow:SetTexture(MEDIA .. "Glow.png")
 orc.glow:SetVertexColor(1, 0.8, 0.2)
 
 orc.face = orc:CreateTexture(nil, "ARTWORK")
-orc.face:SetTexture(MEDIA .. "HappyOrc.png")
+
+-- The holiday picture has room around the orc for his hat and presents: how
+-- much bigger it is than the plain one, and how far off-center his face sits.
+local OUTFITS = {
+	plain = { file = "HappyOrc.png", scale = 1, x = 0, y = 0 },
+	holiday = { file = "HolidayOrc.png", scale = 1.25, x = 0.023, y = 0.148 },
+}
+local outfit = OUTFITS.holiday
+
+local function ApplyOutfit()
+	outfit = db.holidayOff and OUTFITS.plain or OUTFITS.holiday
+	orc.face:SetTexture(MEDIA .. outfit.file)
+end
 
 orc.text = orc:CreateFontString(nil, "OVERLAY", "GameFontNormalHuge")
 orc.text:SetPoint("BOTTOM", orc, "BOTTOM", 0, 0)
@@ -134,9 +152,9 @@ local function ApplyPosition()
 end
 
 local function DrawFace(size, lift)
-	orc.face:SetSize(size, size)
+	orc.face:SetSize(size * outfit.scale, size * outfit.scale)
 	orc.face:ClearAllPoints()
-	orc.face:SetPoint("CENTER", orc, "CENTER", 0, 15 + lift)
+	orc.face:SetPoint("CENTER", orc, "CENTER", size * outfit.x, 15 + lift + size * outfit.y)
 	orc.glow:SetSize(size * 1.7, size * 1.7)
 	orc.glow:ClearAllPoints()
 	orc.glow:SetPoint("CENTER", orc.face, "CENTER", 0, 0)
@@ -158,7 +176,7 @@ local function Animate(self, elapsed)
 end
 
 local function ShowOrc(name, isKing)
-	orc.faceSize = isKing and 190 or 128
+	orc.faceSize = isKing and 190 or 144
 	orc.text:SetText(name .. (isKing and "!!!" or "!"))
 	if isKing then
 		orc.text:SetTextColor(1, 0.82, 0)
@@ -197,15 +215,15 @@ local function ToggleMove()
 	end
 	orc:SetScript("OnUpdate", nil)
 	orc.moving = true
-	orc.faceSize = 128
-	DrawFace(128, 0)
+	orc.faceSize = 144
+	DrawFace(orc.faceSize, 0)
 	orc.glow:Hide()
 	orc.text:SetText("Drag me!")
 	orc.text:SetTextColor(1, 1, 1)
 	orc:SetAlpha(1)
 	orc:EnableMouse(true)
 	orc:Show()
-	Print("Drag the orc where you want it, then type |cffffd100/merry move|r again.")
+	Print("Drag the orc where you want it, then lock it in Options or with |cffffd100/merry move|r.")
 end
 
 ---------------------------------------------------------------------------
@@ -253,6 +271,7 @@ local function CheckUnit(unit)
 	end
 	local now = GetTime()
 	lastSeenGUID, lastSeenName, lastSeenAt = guid, name, now
+	DEVILSAURS[npcID] = name
 	if lastAlert[guid] and now - lastAlert[guid] < REALERT_SECONDS then
 		return
 	end
@@ -262,6 +281,8 @@ end
 
 ---------------------------------------------------------------------------
 -- TAB: target the closest Devilsaur and star it
+--
+-- Off unless the player turns it on (db.tabOn).
 --
 -- TAB is borrowed with a temporary override, never rebound: only while a
 -- living Devilsaur is around that hasn't had its TAB press yet, and for one
@@ -318,14 +339,15 @@ local function IsCovered(guid)
 	return GetTime() - at < TAB_REPEAT_SECONDS or guid == Readable(UnitGUID("target"))
 end
 
--- Name of the closest living Devilsaur with a nameplate and no TAB press yet.
-local function ClosestDevilsaurName()
+-- Name of the closest living Devilsaur with a nameplate, by default leaving out
+-- those that had their TAB press.
+local function ClosestDevilsaurName(includeCovered)
 	local bestName, bestDistance
 	for i = 1, 40 do
 		local unit = "nameplate" .. i
 		if UnitExists(unit) then
 			local guid, _, name = GetDevilsaur(unit)
-			if guid and not IsCovered(guid) then
+			if guid and (includeCovered or not IsCovered(guid)) then
 				local distance = GetDistance(unit)
 				if not bestDistance or distance < bestDistance then
 					bestName, bestDistance = name, distance
@@ -399,7 +421,9 @@ local function TabKeyIsDown()
 end
 
 local function TabIsWanted()
-	return active and not db.tabOff and GetTime() >= tabYieldUntil and WantedName() ~= nil
+	return active and db.tabOn and GetTime() >= tabYieldUntil
+		and GetBindingAction("TAB") ~= KEY_COMMAND -- TAB already is the Devilsaur key
+		and WantedName() ~= nil
 end
 
 local function RefreshTab()
@@ -426,10 +450,66 @@ local function RefreshTab()
 	end
 end
 
+---------------------------------------------------------------------------
+-- The Devilsaur key: an ordinary key binding, chosen in Options or in the
+-- game's own Keybindings screen, that clicks this secure button.
+---------------------------------------------------------------------------
+
+BINDING_HEADER_MALACORSMERRY = "Malacor's Merry Devilsaur Tracker"
+_G["BINDING_NAME_" .. KEY_COMMAND] = "Target and star the closest Devilsaur"
+
+local keyButton = CreateFrame("Button", "MalacorsMerryTargetButton", UIParent, "SecureActionButtonTemplate")
+keyButton:SetSize(1, 1)
+keyButton:SetPoint("CENTER")
+keyButton:SetAlpha(0)
+keyButton:EnableMouse(false)
+keyButton:RegisterForClicks("AnyUp")
+keyButton:SetAttribute("useOnKeyDown", false)
+keyButton:SetAttribute("type1", "macro")
+
+-- Tries every kind, the closest visible one first, so it also works without
+-- nameplates and for one that turns up in the middle of a fight.
+local function BuildKeyMacro()
+	if not active then
+		return ""
+	end
+	local first = ClosestDevilsaurName(true)
+	local names = { first }
+	for _, npcID in ipairs({ 6498, 6499, 6500, KING_MOSH_ID }) do
+		if DEVILSAURS[npcID] ~= first then
+			names[#names + 1] = DEVILSAURS[npcID]
+		end
+	end
+	local macro
+	repeat
+		local lines = { "/cleartarget" }
+		for i, name in ipairs(names) do
+			lines[#lines + 1] = "/targetexact " .. (i > 1 and "[noexists][dead] " or "") .. name
+		end
+		lines[#lines + 1] = "/targetmarker [harm,nodead] !" .. STAR
+		lines[#lines + 1] = "/targetlasttarget [noexists][dead]" -- nothing alive: keep the old target
+		macro = table.concat(lines, "\n")
+		names[#names] = nil -- only matters if the text was too long
+	until #macro <= MACRO_LIMIT or #names == 0
+	return macro
+end
+
+-- Also keeps a current macro ready for combat, when it can't be changed.
+local function RefreshKey()
+	if InCombatLockdown() then
+		return
+	end
+	local macro = BuildKeyMacro()
+	if keyButton:GetAttribute("macrotext1") ~= macro then
+		keyButton:SetAttribute("macrotext1", macro)
+	end
+end
+
 -- Runs just before combat locks bindings. If a Devilsaur is around, keep TAB
 -- for one press, using a macro prepared now. A custom TAB binding is given
 -- back instead, since the macro could not stand in for it.
-local function PrepareTabForCombat()
+local function PrepareForCombat()
+	RefreshKey()
 	RefreshTab()
 	if not tabHeld or InCombatLockdown() then
 		return
@@ -449,6 +529,7 @@ local function QueueRefreshTab()
 	refreshQueued = true
 	C_Timer.After(0, function()
 		refreshQueued = false
+		RefreshKey()
 		RefreshTab()
 		if tabHeld and not ClosestDevilsaurName() then
 			C_Timer.After(SIGHTING_SECONDS, RefreshTab) -- let go when the sighting expires
@@ -467,18 +548,15 @@ tabButton:SetScript("PreClick", function(self)
 	end
 end)
 
-tabButton:SetScript("PostClick", function()
+-- Notes the result of a press. True if it found a Devilsaur.
+local function AfterPress(lookedFor)
 	local guid, _, name = GetDevilsaur("target")
-	lastPress = "looked for " .. tostring(pressedName) .. ", got " .. (name or "no Devilsaur")
+	lastPress = "looked for " .. tostring(lookedFor) .. ", got " .. (name or "no Devilsaur")
 		.. (InCombatLockdown() and " (in combat)" or "")
-	tabHeld = false -- the secure snippet has already released the binding
-	local now = GetTime()
 	if not guid then
-		-- Leave TAB normal for a while, so a miss can never trap it.
-		tabYieldUntil = now + TAB_MISS_SECONDS
-		C_Timer.After(TAB_MISS_SECONDS + 0.1, RefreshTab)
-		return
+		return false
 	end
+	local now = GetTime()
 	tabbed[guid] = now
 	if lastSeenGUID then
 		tabbed[lastSeenGUID] = now
@@ -490,6 +568,24 @@ tabButton:SetScript("PostClick", function()
 		end
 	end
 	C_Timer.After(TAB_REPEAT_SECONDS + 0.1, RefreshTab)
+	return true
+end
+
+tabButton:SetScript("PostClick", function()
+	tabHeld = false -- the secure snippet has already released the binding
+	if not AfterPress(pressedName) then
+		-- Leave TAB normal for a while, so a miss can never trap it.
+		tabYieldUntil = GetTime() + TAB_MISS_SECONDS
+		C_Timer.After(TAB_MISS_SECONDS + 0.1, RefreshTab)
+	end
+end)
+
+keyButton:SetScript("PreClick", RefreshKey)
+keyButton:SetScript("PostClick", function()
+	if active then
+		AfterPress("any (Devilsaur key)")
+		RefreshTab()
+	end
 end)
 
 -- True or false, or nil while the game doesn't know the map.
@@ -544,6 +640,7 @@ local function UpdateZone()
 		wipe(lastAlert)
 		wipe(tabbed)
 		lastSeenGUID, lastSeenName, lastSeenAt = nil, nil, nil
+		RefreshKey()
 		RefreshTab()
 		return
 	end
@@ -562,6 +659,7 @@ local function UpdateZone()
 		end
 	end
 	CheckUnit("target")
+	RefreshKey()
 	RefreshTab()
 end
 
@@ -572,6 +670,8 @@ events:SetScript("OnEvent", function(self, event, unit)
 		db = MalacorsMerryDevilsaurTrackerDB
 		db.sound = db.sound or DEFAULT_SOUND
 		ApplyPosition()
+		ApplyOutfit()
+		ns.CreateMinimapButton()
 		self:RegisterEvent("PLAYER_ENTERING_WORLD")
 		self:RegisterEvent("ZONE_CHANGED_NEW_AREA")
 		self:RegisterEvent("ZONE_CHANGED")
@@ -585,8 +685,9 @@ events:SetScript("OnEvent", function(self, event, unit)
 	elseif event == "NAME_PLATE_UNIT_REMOVED" then
 		QueueRefreshTab()
 	elseif event == "PLAYER_REGEN_DISABLED" then
-		PrepareTabForCombat()
+		PrepareForCombat()
 	elseif event == "PLAYER_REGEN_ENABLED" then
+		RefreshKey()
 		RefreshTab()
 	elseif event == "PLAYER_TARGET_CHANGED" then
 		CheckUnit("target")
@@ -613,6 +714,42 @@ local function SoundNumber()
 	end
 end
 
+local function TestOrc(isKing)
+	ShowOrc(isKing and DEVILSAURS[KING_MOSH_ID] or DEVILSAURS[6498], isKing)
+	if not db.muted then
+		StopAudition()
+		PlayFile(db.sound)
+	end
+end
+
+local function ToggleTab()
+	db.tabOn = not db.tabOn
+	RefreshTab() -- in combat this waits until the fight is over
+end
+
+-- What Options.lua needs.
+ns.KEY_COMMAND = KEY_COMMAND
+ns.MEDIA = MEDIA
+ns.SOUND_COUNT = #SOUNDS
+ns.Print = Print
+ns.TestOrc = TestOrc
+ns.ToggleMove = ToggleMove
+ns.ToggleTab = ToggleTab
+ns.ApplyOutfit = ApplyOutfit
+ns.SoundNumber = SoundNumber
+ns.RefreshTab = RefreshTab
+function ns.GetDB()
+	return db
+end
+function ns.SetSound(number)
+	StopAudition()
+	db.sound = SOUNDS[number]
+	PlayFile(db.sound)
+end
+function ns.IsMoving()
+	return orc.moving
+end
+
 local function HandleSounds(arg)
 	local number = tonumber(arg)
 	if number then
@@ -620,9 +757,7 @@ local function HandleSounds(arg)
 			Print("Pick a number from 1 to " .. #SOUNDS .. ".")
 			return
 		end
-		StopAudition()
-		db.sound = SOUNDS[number]
-		PlayFile(db.sound)
+		ns.SetSound(number)
 		Print("Goblin line " .. number .. " is now your Devilsaur sound.")
 		return
 	end
@@ -644,11 +779,12 @@ end
 local function ShowHelp()
 	Print(active and "On the hunt in Un'Goro!" or "Resting until you reach Un'Goro Crater.")
 	print("  Sound: " .. (db.muted and "muted" or "on") .. ", goblin line " .. (SoundNumber() or "?") .. ". Enemy nameplates: " .. (NameplatesOn() and "on" or "off (needed for automatic alerts)") .. ".")
+	print("  |cffffd100/merry options|r - open Options (or right-click the minimap button)")
 	print("  |cffffd100/merry test|r - show the alert (|cffffd100/merry test mosh|r for King Mosh)")
 	print("  |cffffd100/merry sounds|r - listen to the goblin lines; add a number to pick one")
 	print("  |cffffd100/merry move|r - move the orc, and again to lock it")
 	print("  |cffffd100/merry mute|r - turn the sound on or off")
-	print("  |cffffd100/merry tab|r - TAB targets and stars the closest Devilsaur (now " .. (db.tabOff and "off" or "on") .. ")")
+	print("  |cffffd100/merry tab|r - TAB targets and stars the closest Devilsaur (now " .. (db.tabOn and "on" or "off") .. ")")
 	print("  |cffffd100/merry debug|r - details for a bug report")
 end
 
@@ -666,9 +802,13 @@ local function ShowDebug()
 	Print("debug, version " .. tostring(C_AddOns.GetAddOnMetadata("MalacorsMerryDevilsaurTracker", "Version")))
 	print("  Map " .. tostring(C_Map.GetBestMapForUnit("player")) .. ", tracking " .. tostring(active) .. ", in combat " .. tostring(InCombatLockdown()))
 	print("  Enemy nameplates on: " .. tostring(NameplatesOn()) .. ", in view: " .. plates .. ", Devilsaurs: " .. saurs .. ", TAB would look for: " .. tostring(WantedName()))
-	print("  TAB feature on: " .. tostring(not db.tabOff) .. ", ready: " .. tostring(tabHeld) .. ", TAB does: " .. tostring(GetBindingAction("TAB", true)) .. ", normally: " .. tostring(GetBindingAction("TAB")))
-	print("  Last TAB press: " .. lastPress)
+	print("  TAB feature on: " .. tostring(db.tabOn or false) .. ", ready: " .. tostring(tabHeld) .. ", TAB does: " .. tostring(GetBindingAction("TAB", true)) .. ", normally: " .. tostring(GetBindingAction("TAB")))
+	print("  Devilsaur key: " .. (GetBindingKey(KEY_COMMAND) or "not set"))
+	print("  Last press: " .. lastPress)
 end
+
+ns.HandleSounds = HandleSounds
+ns.ShowDebug = ShowDebug
 
 SLASH_MALACORSMERRY1 = "/merry"
 SlashCmdList["MALACORSMERRY"] = function(message)
@@ -677,12 +817,9 @@ SlashCmdList["MALACORSMERRY"] = function(message)
 	end
 	local command, arg = strtrim(message or ""):lower():match("^(%S*)%s*(.-)$")
 	if command == "test" then
-		local isKing = arg == "mosh"
-		ShowOrc(isKing and "King Mosh" or "Devilsaur", isKing)
-		if not db.muted then
-			StopAudition()
-			PlayFile(db.sound)
-		end
+		TestOrc(arg == "mosh")
+	elseif command == "options" or command == "config" then
+		ns.ToggleOptions()
 	elseif command == "sounds" or command == "sound" then
 		HandleSounds(arg)
 	elseif command == "move" then
@@ -691,12 +828,12 @@ SlashCmdList["MALACORSMERRY"] = function(message)
 		db.muted = not db.muted
 		Print(db.muted and "Sound muted." or "Sound on.")
 	elseif command == "tab" then
-		db.tabOff = not db.tabOff
-		RefreshTab() -- in combat this waits until the fight is over
-		Print(db.tabOff and "TAB is left alone." or "TAB targets and stars the closest Devilsaur when one is near.")
+		ToggleTab()
+		Print(db.tabOn and "TAB targets and stars the closest Devilsaur when one is near." or "TAB is left alone.")
 	elseif command == "debug" then
 		ShowDebug()
 	else
 		ShowHelp()
 	end
+	ns.RefreshOptions()
 end
