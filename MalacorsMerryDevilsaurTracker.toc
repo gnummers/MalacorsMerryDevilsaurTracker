@@ -1,0 +1,9 @@
+## Interface: 16001
+## Title: Malacor's Merry Devilsaur Tracker
+## Notes: A happy orc and a cheerful goblin greet every Devilsaur you find in Un'Goro Crater. TAB targets and stars the closest one. /merry for help.
+## Author: Claude for Malacor
+## Version: 1.1.0
+## SavedVariables: MalacorsMerryDevilsaurTrackerDB
+## IconTexture: Interface\AddOns\MalacorsMerryDevilsaurTracker\Media\HappyOrc.png
+
+MalacorsMerryDevilsaurTracker.lua
