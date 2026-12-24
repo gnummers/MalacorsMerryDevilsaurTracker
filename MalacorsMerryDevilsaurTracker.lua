@@ -19,7 +19,9 @@ local SOUND_GAP_SECONDS = 10
 local SHOW_SECONDS = 4
 local FADE_SECONDS = 0.8
 local AUDITION_GAP_SECONDS = 3.5
-local TAB_YIELD_SECONDS = 2 -- after a TAB press, TAB is normal for this long
+local TAB_MISS_SECONDS = 5 -- after a TAB press that found nothing, TAB is normal for this long
+local TAB_REPEAT_SECONDS = 60 -- after a TAB press, the Devilsaurs in view don't take TAB again for this long
+local KEY_HOLD_LIMIT = 2 -- a key that reads as held for longer is taken as stuck (Alt-Tab can do that)
 local SIGHTING_SECONDS = 15 -- TAB stays ready this long after a sighting without a nameplate
 local STAR = 1
 
@@ -43,7 +45,7 @@ end
 local db
 local active = false
 local lastAlert = {} -- [guid] = time of last alert
-local lastSeenName, lastSeenAt -- latest living Devilsaur, however it was noticed
+local lastSeenGUID, lastSeenName, lastSeenAt -- latest living Devilsaur, however it was noticed
 local lastSoundAt
 local soundHandle
 local auditionRun = 0
@@ -250,7 +252,7 @@ local function CheckUnit(unit)
 		return
 	end
 	local now = GetTime()
-	lastSeenName, lastSeenAt = name, now
+	lastSeenGUID, lastSeenName, lastSeenAt = guid, name, now
 	if lastAlert[guid] and now - lastAlert[guid] < REALERT_SECONDS then
 		return
 	end
@@ -262,7 +264,7 @@ end
 -- TAB: target the closest Devilsaur and star it
 --
 -- TAB is borrowed with a temporary override, never rebound: only while a
--- living Devilsaur is around that hasn't just been tabbed to, and for one
+-- living Devilsaur is around that hasn't had its TAB press yet, and for one
 -- press. The rest of the time TAB does whatever the player has it bound to.
 ---------------------------------------------------------------------------
 
@@ -284,7 +286,9 @@ SecureHandlerWrapScript(tabButton, "OnClick",
 
 local tabHeld = false
 local tabYieldUntil = 0
-local tabbedGUID
+local tabbed = {} -- [guid] = time of the TAB press that covered this Devilsaur
+local keyHeldSince, keyCheckedAt
+local keyRetryQueued = false
 local refreshQueued = false
 local lastPress = "none yet"
 
@@ -304,14 +308,24 @@ local function GetDistance(unit)
 	return ok and Readable(near) and 28 or 100
 end
 
--- Name of the closest living Devilsaur with a nameplate.
+-- One TAB press covers every Devilsaur in view. Otherwise TAB would be taken
+-- again as soon as it moved to another enemy, and could never cycle past.
+local function IsCovered(guid)
+	local at = tabbed[guid]
+	if not at then
+		return false
+	end
+	return GetTime() - at < TAB_REPEAT_SECONDS or guid == Readable(UnitGUID("target"))
+end
+
+-- Name of the closest living Devilsaur with a nameplate and no TAB press yet.
 local function ClosestDevilsaurName()
 	local bestName, bestDistance
 	for i = 1, 40 do
 		local unit = "nameplate" .. i
 		if UnitExists(unit) then
 			local guid, _, name = GetDevilsaur(unit)
-			if guid then
+			if guid and not IsCovered(guid) then
 				local distance = GetDistance(unit)
 				if not bestDistance or distance < bestDistance then
 					bestName, bestDistance = name, distance
@@ -322,24 +336,20 @@ local function ClosestDevilsaurName()
 	return bestName
 end
 
--- What TAB should look for: the closest with a nameplate, else a recent sighting.
+local function TabIsNormal()
+	return GetBindingAction("TAB") == "TARGETNEARESTENEMY"
+end
+
+-- What TAB should look for: the closest with a nameplate, else a recent
+-- sighting. A sighting may be out of reach by now, and a miss would swallow a
+-- press of a custom binding, so that needs a nameplate.
 local function WantedName()
 	local name = ClosestDevilsaurName()
-	if not name and lastSeenAt and GetTime() - lastSeenAt < SIGHTING_SECONDS then
+	if not name and lastSeenAt and GetTime() - lastSeenAt < SIGHTING_SECONDS
+		and not IsCovered(lastSeenGUID) and TabIsNormal() then
 		name = lastSeenName
 	end
 	return name
-end
-
--- Only our own TAB press counts: this client hides raid marks from addons, so
--- there is no telling whether a target already has its star.
-local function TargetIsDone()
-	local guid = GetDevilsaur("target")
-	return guid ~= nil and guid == tabbedGUID
-end
-
-local function TabIsNormal()
-	return GetBindingAction("TAB") == "TARGETNEARESTENEMY"
 end
 
 local function ReleaseTab()
@@ -364,21 +374,55 @@ local function BuildTabMacro()
 	-- Nothing found (or only a corpse): do what an ordinary TAB would.
 	if TabIsNormal() then
 		lines[#lines + 1] = name and "/targetenemy [noexists]" or "/targetenemy"
+	elseif name then
+		-- A custom binding has no such stand-in: put the old target back.
+		lines[#lines + 1] = "/targetlasttarget [noexists]"
+		lines[#lines + 1] = "/cleartarget [dead,nohelp]" -- unless that is the corpse
 	end
 	return table.concat(lines, "\n"), name
+end
+
+-- A key release goes to whatever the key is bound to at that moment, so the
+-- override must not change while TAB is down.
+local function TabKeyIsDown()
+	if not IsKeyDown("TAB") then
+		keyHeldSince = nil
+		return false
+	end
+	local now = GetTime()
+	-- Checks run every 0.1 seconds during a hold; after a gap it's a new press.
+	if not keyHeldSince or now - keyCheckedAt > 0.5 then
+		keyHeldSince = now
+	end
+	keyCheckedAt = now
+	return now - keyHeldSince < KEY_HOLD_LIMIT
+end
+
+local function TabIsWanted()
+	return active and not db.tabOff and GetTime() >= tabYieldUntil and WantedName() ~= nil
 end
 
 local function RefreshTab()
 	if InCombatLockdown() then
 		return
 	end
-	local wanted = active and not db.tabOff and GetTime() >= tabYieldUntil
-		and not TargetIsDone() and WantedName() ~= nil
-	if not wanted then
-		ReleaseTab()
-	elseif not tabHeld then
+	local wanted = TabIsWanted()
+	if wanted == tabHeld then
+		return
+	end
+	if TabKeyIsDown() then
+		if not keyRetryQueued then
+			keyRetryQueued = true
+			C_Timer.After(0.1, function()
+				keyRetryQueued = false
+				RefreshTab()
+			end)
+		end
+	elseif wanted then
 		SetOverrideBindingClick(tabButton, true, "TAB", "MalacorsMerryTabButton", "LeftButton")
 		tabHeld = true
+	else
+		ReleaseTab()
 	end
 end
 
@@ -390,10 +434,10 @@ local function PrepareTabForCombat()
 	if not tabHeld or InCombatLockdown() then
 		return
 	end
-	if TabIsNormal() then
+	if TabIsNormal() and TabIsWanted() then
 		tabButton:SetAttribute("macrotext1", (BuildTabMacro()))
 	else
-		ReleaseTab()
+		ReleaseTab() -- even if TAB is down: there is no later chance
 	end
 end
 
@@ -427,20 +471,36 @@ tabButton:SetScript("PostClick", function()
 	local guid, _, name = GetDevilsaur("target")
 	lastPress = "looked for " .. tostring(pressedName) .. ", got " .. (name or "no Devilsaur")
 		.. (InCombatLockdown() and " (in combat)" or "")
-	tabbedGUID = guid
 	tabHeld = false -- the secure snippet has already released the binding
+	local now = GetTime()
 	if not guid then
-		-- Leave TAB normal for a moment, so a miss can never trap it.
-		tabYieldUntil = GetTime() + TAB_YIELD_SECONDS
-		C_Timer.After(TAB_YIELD_SECONDS + 0.1, RefreshTab)
+		-- Leave TAB normal for a while, so a miss can never trap it.
+		tabYieldUntil = now + TAB_MISS_SECONDS
+		C_Timer.After(TAB_MISS_SECONDS + 0.1, RefreshTab)
+		return
 	end
+	tabbed[guid] = now
+	if lastSeenGUID then
+		tabbed[lastSeenGUID] = now
+	end
+	for i = 1, 40 do
+		local inView = UnitExists("nameplate" .. i) and GetDevilsaur("nameplate" .. i)
+		if inView then
+			tabbed[inView] = now
+		end
+	end
+	C_Timer.After(TAB_REPEAT_SECONDS + 0.1, RefreshTab)
 end)
 
+-- True or false, or nil while the game doesn't know the map.
 local function InUngoro()
 	if IsInInstance() then
 		return false
 	end
 	local mapID = C_Map.GetBestMapForUnit("player")
+	if not mapID then
+		return nil
+	end
 	while mapID and mapID ~= 0 do
 		if mapID == UNGORO_MAP_ID then
 			return true
@@ -457,8 +517,21 @@ end
 
 local events = CreateFrame("Frame")
 
+local mapRetryQueued = false
+
 local function UpdateZone()
 	local inside = InUngoro()
+	if inside == nil then
+		-- Not the same as having left: keep things as they are and ask again.
+		if not mapRetryQueued then
+			mapRetryQueued = true
+			C_Timer.After(2, function()
+				mapRetryQueued = false
+				UpdateZone()
+			end)
+		end
+		return
+	end
 	if inside == active then
 		return
 	end
@@ -469,7 +542,8 @@ local function UpdateZone()
 		events:UnregisterEvent("UPDATE_MOUSEOVER_UNIT")
 		events:UnregisterEvent("NAME_PLATE_UNIT_REMOVED")
 		wipe(lastAlert)
-		tabbedGUID, lastSeenName, lastSeenAt = nil, nil, nil
+		wipe(tabbed)
+		lastSeenGUID, lastSeenName, lastSeenAt = nil, nil, nil
 		RefreshTab()
 		return
 	end

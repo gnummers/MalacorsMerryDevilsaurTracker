@@ -16,7 +16,7 @@ Keep enemy nameplates on. The addon needs them to notice Devilsaurs on its own.
 
 ## TAB
 
-With a Devilsaur around, the first TAB press targets the closest one and marks it with a star. Then TAB goes back to whatever you have it bound to. Your saved key bindings are never changed.
+With a Devilsaur around, the first TAB press targets the closest one and marks it with a star. Then TAB goes back to whatever you have it bound to, until a new Devilsaur appears or a minute has passed. Your saved key bindings are never changed.
 
 In combat this works for one press, if the Devilsaur was spotted before the fight started and TAB has its default binding.
 
