@@ -40,3 +40,7 @@ Everything here is also in Options.
 | `/merry mute` | Turn the sound on or off |
 | `/merry tab` | Turn TAB targeting on or off (starts off) |
 | `/merry debug` | Details for a bug report |
+
+## License
+
+[GNU General Public License v3](LICENSE). The bundled libraries in `Libs` keep their own terms; see `Libs/NOTICE.txt`.
